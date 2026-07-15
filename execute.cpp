@@ -2,66 +2,108 @@
 #include <string>
 #include <unistd.h>
 #include <sys/wait.h>
-#include <cstring>
-#include <csignal>
-#include "microshell.h"  
+#include <cstdio>
+#include "microshell.h"
 #include "job.h"
 
 using namespace std;
 
-pid_t fg_pgid = -1;
+// Fix 3: Robust multi-stage pipeline execution.
+//
+// One loop, one "previous read end" carried between stages, and rigorous
+// closing of every pipe fd in both parent and child. This is what prevents
+// the classic "the pipeline hangs" bug: if any process keeps a write end
+// open, the reader never sees EOF. The golden rule enforced here is that after
+// dup2() every process closes every pipe fd it still holds.
+//
+// It also replaces the previous rotating-buffer scheme, whose
+// `alternate((int**)pipes)` cast an int[2][2] to int** -- undefined behavior.
+//
+// Fix 2 hooks in here too: the whole pipeline shares one process group (pgid),
+// we hand that group the terminal with tcsetpgrp(), and each child restores
+// default signal dispositions before exec.
+void run_pipeline(const vector<vector<string>>& commands, bool background) {
+    const size_t n = commands.size();
+    if (n == 0) return;
 
-void execute(const vector<string>& command) {
-    static io pipes[2];
+    int prev_read = -1;         // read end of the previous pipe (this stage's stdin)
+    pid_t pgid = 0;             // leader pid == group id for the whole pipeline
+    vector<pid_t> pids;
+    pids.reserve(n);
 
-    if (pipe_count && pipe(pipes[CURRENT]) == ERROR)
-        exit_error("pipe");
+    for (size_t i = 0; i < n; ++i) {
+        const bool last = (i + 1 == n);
+        int fds[2] = { -1, -1 };
+        if (!last && pipe(fds) == ERROR)
+            exit_error("pipe");
 
-    pid_t pid = fork();
+        pid_t pid = fork();
+        if (pid == ERROR) {
+            exit_error("fork");
+        } else if (pid == CHILD) {
+            // ---------- CHILD ----------
+            // Join the shared process group (leader creates it).
+            if (pgid == 0) pgid = getpid();
+            setpgid(0, pgid);
+            reset_signals_for_child();          // Fix 2: default signal behavior
 
-    if (pid == CHILD) {
-        setpgid(0, 0);  // Create a new process group
+            if (prev_read != -1) { dup2(prev_read, STDIN_FILENO);  close(prev_read); }
+            if (!last)           { dup2(fds[1],    STDOUT_FILENO); }
 
-        vector<string> args = command;
-        if (redirect_in(args) && connect(pipes) && redirect_out(args)) {
-            vector<char*> c_args;
-            for (auto& arg : args)
-                c_args.push_back(const_cast<char*>(arg.c_str()));
-            c_args.push_back(nullptr);
+            // Close every leftover pipe fd BEFORE exec so readers get EOF.
+            if (fds[0] != -1) close(fds[0]);
+            if (fds[1] != -1) close(fds[1]);
 
-            execvp(c_args[0], c_args.data());
+            vector<string> args = commands[i];
+            if (!apply_redirections(args))       // Fix 1: per-stage < > >>
+                _exit(1);
+            if (args.empty())                    // e.g. `> file` with no command
+                _exit(0);
 
-            // Only if exec fails
-            perror(("Command not found: " + command[0]).c_str());
-            exit_error("execvp");
-        }
-    }
-    else if (pid > 0) {
-        setpgid(pid, pid);  // Set child's pgid to its pid
-        fg_pgid = pid;
-        
-        if (is_background) {
-            add_job(pid, command[0]);  // Track background job
+            vector<char*> argv;
+            argv.reserve(args.size() + 1);
+            for (auto& a : args)
+                argv.push_back(const_cast<char*>(a.c_str()));
+            argv.push_back(nullptr);
+
+            execvp(argv[0], argv.data());        // execvp does PATH resolution
+            perror(argv[0]);
+            _exit(127);
         } else {
-            // Foreground job: Give terminal control to the child
-            tcsetpgrp(STDIN_FILENO, pid);
+            // ---------- PARENT ----------
+            if (pgid == 0) pgid = pid;
+            setpgid(pid, pgid);                  // race-proof: set in both processes
+            pids.push_back(pid);
 
-            int status;
-            waitpid(pid, &status, WUNTRACED);  // WUNTRACED for Ctrl+Z
-            
-            // Return terminal control to shell
-            tcsetpgrp(STDIN_FILENO, getpgrp());
-            fg_pgid = -1;
-            
-            // If the process exited (not stopped), clean up
-            if (!WIFSTOPPED(status)) {
-                remove_job(pid);
+            if (prev_read != -1) close(prev_read);   // drop the old read end
+            if (!last) {
+                close(fds[1]);                       // parent never writes
+                prev_read = fds[0];                  // hand read end to next stage
             }
         }
-    } else {
-        exit_error("fork");
+    }
+    if (prev_read != -1) close(prev_read);
+
+    if (background) {
+        add_job(pgid, commands[0].empty() ? "?" : commands[0][0]);
+        printf("[bg] pgid %d\n", (int)pgid);
+        return;
     }
 
-    close_(pipes);
-    alternate((int**)pipes);
+    // ---- Foreground: give the pipeline the terminal, wait for every member ----
+    tcsetpgrp(STDIN_FILENO, pgid);
+
+    int status = 0;
+    bool stopped = false;
+    for (pid_t p : pids) {
+        waitpid(p, &status, WUNTRACED);          // WUNTRACED so Ctrl+Z is observed
+        if (WIFSTOPPED(status)) stopped = true;
+    }
+
+    tcsetpgrp(STDIN_FILENO, getpgrp());          // reclaim terminal (needs SIGTTOU ignored)
+
+    if (stopped) {
+        add_job(pgid, commands[0].empty() ? "?" : commands[0][0]);
+        set_job_state(pgid, false);   // record it as Stopped, not Running
+    }
 }

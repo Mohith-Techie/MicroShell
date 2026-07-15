@@ -7,7 +7,6 @@ add_executable(MicroShell
         main.cpp
         execute.cpp
         parse.cpp
-        pipe.cpp
         redirect.cpp
         utility.cpp
         builtin.cpp
